@@ -48,4 +48,17 @@ public interface ObserverMXBean extends ZooKeeperServerMXBean {
      */
     void setLearnerMaster(String learnerMaster);
 
+    /**
+     * @return the current read lag of this Observer in transactions, or -1
+     *         when the position of the learner master is not known yet
+     */
+    long getReadLagTxns();
+
+    /**
+     * @return the maximum number of transactions this Observer may lag before
+     *         guarded reads are rejected, or a negative value when the guard
+     *         is disabled
+     */
+    long getMaxReadLagTxns();
+
 }

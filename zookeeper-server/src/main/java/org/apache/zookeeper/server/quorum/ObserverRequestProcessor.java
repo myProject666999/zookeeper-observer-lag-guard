@@ -21,7 +21,10 @@ package org.apache.zookeeper.server.quorum;
 import java.io.IOException;
 import java.util.concurrent.LinkedBlockingQueue;
 import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.KeeperException.Code;
 import org.apache.zookeeper.ZooDefs.OpCode;
+import org.apache.zookeeper.proto.ReplyHeader;
+import org.apache.zookeeper.server.RateLogger;
 import org.apache.zookeeper.server.Request;
 import org.apache.zookeeper.server.RequestProcessor;
 import org.apache.zookeeper.server.ServerMetrics;
@@ -38,6 +41,12 @@ import org.slf4j.LoggerFactory;
 public class ObserverRequestProcessor extends ZooKeeperCriticalThread implements RequestProcessor {
 
     private static final Logger LOG = LoggerFactory.getLogger(ObserverRequestProcessor.class);
+
+    /**
+     * Rejections caused by read lag are emitted through this logger so that a
+     * burst of stale reads cannot flood the log.
+     */
+    private final RateLogger readLagRateLogger = new RateLogger(LOG, 15 * 1000);
 
     ObserverZooKeeperServer zks;
 
@@ -77,6 +86,14 @@ public class ObserverRequestProcessor extends ZooKeeperCriticalThread implements
 
                 // Screen quorum requests against ACLs first
                 if (!zks.authWriteRequest(request)) {
+                    continue;
+                }
+
+                // Refuse reads that would expose data this Observer has not
+                // caught up to yet. This must happen before the request is
+                // handed to the CommitProcessor so that no watches are left
+                // behind on the server for a request that is never served.
+                if (rejectIfTooFarBehind(request)) {
                     continue;
                 }
 
@@ -127,6 +144,43 @@ public class ObserverRequestProcessor extends ZooKeeperCriticalThread implements
             handleException(this.getName(), e);
         }
         LOG.info("ObserverRequestProcessor exited loop!");
+    }
+
+    /**
+     * Rejects a request when the Observer is lagging too far behind its
+     * learner master to serve it. Only data-tree reads are subject to the
+     * guard; writes, session handling and administrative reads pass through.
+     *
+     * @return {@code true} when the request was rejected and must be dropped
+     */
+    private boolean rejectIfTooFarBehind(Request request) {
+        Observer observer = zks.getObserver();
+        if (request.cnxn == null || observer == null || !observer.isReadRejected(request.type)) {
+            return false;
+        }
+        ServerMetrics.getMetrics().OBSERVER_READ_REJECTED.add(1);
+        readLagRateLogger.rateLimitLog(
+            "Rejecting read request from an Observer that is too far behind its learner master",
+            String.format(
+                "session=0x%s op=%s lag=%d threshold=%d",
+                Long.toHexString(request.sessionId),
+                Request.op2String(request.type),
+                observer.getReadLagTxns(),
+                Observer.getMaxReadLagTxns()));
+        // The request will not reach FinalRequestProcessor, so settle the
+        // accounting it would have done there.
+        zks.decInProcess();
+        zks.requestFinished(request);
+        ReplyHeader hdr = new ReplyHeader(
+            request.cxid,
+            zks.getZKDatabase().getDataTreeLastProcessedZxid(),
+            Code.THROTTLEDOP.intValue());
+        try {
+            request.cnxn.sendResponse(hdr, null, "response");
+        } catch (IOException e) {
+            LOG.warn("Unable to send read lag rejection to session 0x{}", Long.toHexString(request.sessionId), e);
+        }
+        return true;
     }
 
     /**

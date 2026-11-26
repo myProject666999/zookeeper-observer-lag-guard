@@ -77,6 +77,8 @@ public final class ServerMetrics {
         PROPAGATION_LATENCY = metricsContext.getSummary("propagation_latency", DetailLevel.ADVANCED);
         FOLLOWER_SYNC_TIME = metricsContext.getSummary("follower_sync_time", DetailLevel.BASIC);
         OBSERVER_SYNC_TIME = metricsContext.getSummary("observer_sync_time", DetailLevel.BASIC);
+        OBSERVER_READ_LAG = metricsContext.getSummary("observer_read_lag", DetailLevel.BASIC);
+        OBSERVER_READ_REJECTED = metricsContext.getCounter("observer_read_rejected");
         ELECTION_TIME = metricsContext.getSummary("election_time", DetailLevel.BASIC);
         LOOKING_COUNT = metricsContext.getCounter("looking_count");
         DIFF_COUNT = metricsContext.getCounter("diff_count");
@@ -355,6 +357,18 @@ public final class ServerMetrics {
 
     public final Summary FOLLOWER_SYNC_TIME;
     public final Summary OBSERVER_SYNC_TIME;
+
+    /**
+     * The read lag of an Observer, in transactions, as measured at each PING
+     * received from its learner master.
+     */
+    public final Summary OBSERVER_READ_LAG;
+
+    /**
+     * The number of client read requests rejected by an Observer because it
+     * was lagging too far behind its learner master.
+     */
+    public final Counter OBSERVER_READ_REJECTED;
 
     public final Summary ELECTION_TIME;
 

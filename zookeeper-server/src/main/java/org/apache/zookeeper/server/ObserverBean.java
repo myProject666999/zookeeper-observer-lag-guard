@@ -63,4 +63,12 @@ public class ObserverBean extends ZooKeeperServerBean implements ObserverMXBean 
         }
     }
 
+    public long getReadLagTxns() {
+        return observer.getReadLagTxns();
+    }
+
+    public long getMaxReadLagTxns() {
+        return Observer.getMaxReadLagTxns();
+    }
+
 }

@@ -989,6 +989,21 @@ of servers — that is, when deploying clusters of servers.
   so as to prevent unexpected additional load on the voting peers during
   the process. Defaults to 200 ms.
 
+- _observer.maxReadLag_ :
+  (Java system property only: **zookeeper.observer.maxReadLag**)
+  Maximum number of transactions an Observer may lag behind the position
+  reported by its learner master before read requests that expose data tree
+  contents (`getData`, `exists`, `getChildren`, `getChildren2`,
+  `getAllChildrenNumber`, `getACL`, `getEphemerals`, `multiRead`) are rejected.
+  Lag is measured in transactions as of the last heartbeat; reads are rejected
+  only when the lag is strictly greater than this value. When unset or negative
+  the guard is disabled; `0` admits only fully caught-up reads. Rejected reads
+  are returned as `THROTTLEDOP`; watch registration on the server and client is
+  skipped for those requests. Writes, `sync`, `ping`, watch management, `whoAmI`
+  and session create/close are never affected. The current lag is exported as
+  the `observer_read_lag` metric and via the Observer MXBean. Disabled by
+  default.
+
 - _localSessionsEnabled_ and _localSessionsUpgradingEnabled_ :
   **New in 3.5:**
   Optional value is true or false. Their default values are false.

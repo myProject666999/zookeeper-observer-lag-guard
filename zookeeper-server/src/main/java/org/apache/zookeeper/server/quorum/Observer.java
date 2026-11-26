@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.jute.Record;
+import org.apache.zookeeper.ZooDefs.OpCode;
 import org.apache.zookeeper.common.Time;
 import org.apache.zookeeper.server.ObserverBean;
 import org.apache.zookeeper.server.Request;
@@ -31,6 +32,7 @@ import org.apache.zookeeper.server.TxnLogEntry;
 import org.apache.zookeeper.server.quorum.QuorumPeer.QuorumServer;
 import org.apache.zookeeper.server.quorum.flexible.QuorumVerifier;
 import org.apache.zookeeper.server.util.SerializeUtils;
+import org.apache.zookeeper.server.util.ZxidUtils;
 import org.apache.zookeeper.txn.SetDataTxn;
 import org.apache.zookeeper.txn.TxnDigest;
 import org.apache.zookeeper.txn.TxnHeader;
@@ -65,15 +67,181 @@ public class Observer extends Learner {
      */
     public static final String OBSERVER_ELECTION_DELAY_MS = "zookeeper.observer.election.DelayMs";
 
+    /**
+     * Maximum number of transactions an Observer is allowed to lag behind the
+     * position reported by its learner master before read requests that expose
+     * the contents of the data tree are rejected. A missing or negative value
+     * disables the guard (the default), and zero only admits reads that are
+     * fully caught up.
+     */
+    public static final String OBSERVER_MAX_READ_LAG = "zookeeper.observer.maxReadLag";
+
+    /**
+     * Sentinel meaning "no position is known yet". Valid zxids are never
+     * negative, so this cannot collide with a position reported by a master.
+     */
+    public static final long UNKNOWN_ZXID_POSITION = -1L;
+
     private static final long reconnectDelayMs;
 
     private static volatile long observerElectionDelayMs;
+
+    /**
+     * Threshold for {@link #OBSERVER_MAX_READ_LAG}, in transactions. A
+     * negative value disables the read guard.
+     */
+    private static volatile long maxReadLagTxns;
 
     static {
         reconnectDelayMs = Long.getLong(OBSERVER_RECONNECT_DELAY_MS, 0);
         LOG.info("{} = {}", OBSERVER_RECONNECT_DELAY_MS, reconnectDelayMs);
         observerElectionDelayMs = Long.getLong(OBSERVER_ELECTION_DELAY_MS, 200);
         LOG.info("{} = {}", OBSERVER_ELECTION_DELAY_MS , observerElectionDelayMs);
+        maxReadLagTxns = Long.getLong(OBSERVER_MAX_READ_LAG, -1L);
+        LOG.info("{} = {}", OBSERVER_MAX_READ_LAG, maxReadLagTxns);
+    }
+
+    /**
+     * The position advertised by the learner master in the most recent PING,
+     * or {@link #UNKNOWN_ZXID_POSITION} if no PING has been seen on the
+     * current connection. Written by the QuorumPeer thread that reads packets
+     * from the master and read by ObserverRequestProcessor threads.
+     *
+     * <p>The meaning of this value depends on who is the learner master: for a
+     * Leader it is {@code lastProposed} (which includes proposals that are not
+     * committed yet), and for an ObserverMaster it is the zxid of the last
+     * committed packet that was sent to observers (zero before the first one).
+     */
+    private volatile long lastPingZxid = UNKNOWN_ZXID_POSITION;
+
+    /**
+     * Reads the current read-lag of this Observer, in transactions.
+     *
+     * <p>The advertised position is read first and the locally applied
+     * position second. Both fields are volatile, and the applied position only
+     * moves forward, so a concurrent commit between the two reads can only
+     * make the computed lag smaller than the true lag. Underestimating is the
+     * safe direction: a read may be admitted while slightly stale, but a read
+     * is never rejected on the strength of a stale applied position.
+     *
+     * @return the lag in transactions, or {@link #UNKNOWN_ZXID_POSITION} when
+     *         no PING has been observed on the current connection yet
+     */
+    public long getReadLagTxns() {
+        long proposed = lastPingZxid;
+        if (proposed == UNKNOWN_ZXID_POSITION) {
+            return UNKNOWN_ZXID_POSITION;
+        }
+        long applied = zk.getZKDatabase().getDataTreeLastProcessedZxid();
+        return computeLagTxns(proposed, applied);
+    }
+
+    /**
+     * Computes how many transactions behind {@code proposedZxid} the
+     * {@code appliedZxid} position is.
+     *
+     * <p>Within one epoch the difference of the two counters is used. When the
+     * advertised position belongs to a newer epoch than the applied position,
+     * the observer has completed synchronization and everything committed in
+     * the old epoch is known to have arrived, so the new epoch's counter is
+     * used directly. A position from an older epoch is treated as no lag.
+     * Any negative result is clamped to zero.
+     */
+    static long computeLagTxns(long proposedZxid, long appliedZxid) {
+        if (proposedZxid == UNKNOWN_ZXID_POSITION || appliedZxid == UNKNOWN_ZXID_POSITION) {
+            return UNKNOWN_ZXID_POSITION;
+        }
+        long proposedEpoch = ZxidUtils.getEpochFromZxid(proposedZxid);
+        long appliedEpoch = ZxidUtils.getEpochFromZxid(appliedZxid);
+        if (proposedEpoch < appliedEpoch) {
+            return 0;
+        }
+        long lag = (proposedEpoch == appliedEpoch)
+            ? ZxidUtils.getCounterFromZxid(proposedZxid) - ZxidUtils.getCounterFromZxid(appliedZxid)
+            : ZxidUtils.getCounterFromZxid(proposedZxid);
+        return Math.max(lag, 0);
+    }
+
+    /**
+     * Records a position advertised by the learner master in a PING and
+     * publishes the resulting lag. Called on the thread that reads packets
+     * from the master.
+     */
+    private void onPingReceived(long zxid) {
+        lastPingZxid = zxid;
+        long lag = getReadLagTxns();
+        if (lag != UNKNOWN_ZXID_POSITION) {
+            ServerMetrics.getMetrics().OBSERVER_READ_LAG.add(lag);
+        }
+    }
+
+    /**
+     * Forgets the advertised position. Must be invoked whenever the connection
+     * to the learner master ends so that a value from a previous connection
+     * cannot be reused while the observer resynchronizes.
+     */
+    void resetPingPosition() {
+        lastPingZxid = UNKNOWN_ZXID_POSITION;
+    }
+
+    /**
+     * @return the position most recently advertised by the learner master, or
+     *         {@link #UNKNOWN_ZXID_POSITION} if none has been seen yet
+     */
+    public long getLastPingZxid() {
+        return lastPingZxid;
+    }
+
+    public static long getMaxReadLagTxns() {
+        return maxReadLagTxns;
+    }
+
+    // VisibleForTesting
+    static void setMaxReadLagTxns(long maxReadLag) {
+        maxReadLagTxns = maxReadLag;
+        LOG.info("{} = {}", OBSERVER_MAX_READ_LAG, maxReadLagTxns);
+    }
+
+    /**
+     * Returns whether {@code opCode} is a read request whose response exposes
+     * the contents of the data tree, and is therefore subject to the read
+     * guard.
+     *
+     * <p>{@link Request#isQuorum()} must not be used here: most of the
+     * requests that are exempt (ping, sync, setWatches, whoAmI, ...) also
+     * report {@code false} to that method, so it cannot distinguish them from
+     * the guarded reads.
+     */
+    public static boolean isLagGuardedRead(int opCode) {
+        switch (opCode) {
+        case OpCode.getData:
+        case OpCode.exists:
+        case OpCode.getChildren:
+        case OpCode.getChildren2:
+        case OpCode.getAllChildrenNumber:
+        case OpCode.getACL:
+        case OpCode.getEphemerals:
+        case OpCode.multiRead:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /**
+     * Decides whether a read request must be rejected because this Observer is
+     * too far behind its learner master. Guarding is disabled when the
+     * threshold is negative; a lag of exactly the threshold is admitted, and
+     * an unknown position is admitted (the observer has not received a PING
+     * since connecting).
+     */
+    public boolean isReadRejected(int opCode) {
+        long threshold = maxReadLagTxns;
+        if (threshold < 0 || !isLagGuardedRead(opCode)) {
+            return false;
+        }
+        long lag = getReadLagTxns();
+        return lag != UNKNOWN_ZXID_POSITION && lag > threshold;
     }
 
     /**
@@ -137,6 +305,9 @@ public class Observer extends Learner {
             }
         } finally {
             currentLearnerMaster = null;
+            // The advertised position belongs to the connection that just
+            // ended; it must not be reused while reconnecting and resyncing.
+            resetPingPosition();
             zk.unregisterJMX(this);
             if (connectTime != 0) {
                 long connectionDuration = System.currentTimeMillis() - connectTime;
@@ -182,6 +353,9 @@ public class Observer extends Learner {
         Record txn;
         switch (qp.getType()) {
         case Leader.PING:
+            // Remember where the master says it is before replying, so the
+            // guard can use the position even if writing the reply blocks.
+            onPingReceived(qp.getZxid());
             ping(qp);
             break;
         case Leader.PROPOSAL:
